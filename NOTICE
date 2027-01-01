@@ -1,0 +1,14 @@
+tinyasr-dictate
+Copyright 2027 Aaditya Ranka (aadiverse7)
+
+This product includes or depends on software and models from the following projects:
+
+- tinyasr (https://github.com/dkaraush/tinyasr)
+  Vendored source-only in vendor/tinyasr/ at commit 82df8aaa266baacd80f54f80459028dd24e55b31 (API v10).
+  Licensed under the Apache License, Version 2.0 (see vendor/tinyasr/LICENSE).
+  Speech recognition models (https://huggingface.co/TelegramMessenger/TinyASR)
+  are licensed under the Apache License, Version 2.0 and trained primarily on
+  YODAS v3 (ESPnet, CC BY 3.0).
+
+- Silero VAD (https://github.com/snakers4/silero-vad)
+  Licensed under the MIT License.

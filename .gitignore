@@ -1,0 +1,19 @@
+# Build artifacts
+/target
+/target-*
+*.exe
+*.zip
+*.pdb
+
+# Downloaded model weights (fetch via scripts/download-models.ps1)
+/models
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+
+# Editor / OS noise
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
