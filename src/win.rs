@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -9,8 +10,8 @@ use windows_sys::Win32::Foundation::{
     WPARAM,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -19,8 +20,8 @@ use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_H, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL,
-    VK_RMENU, VK_RWIN, VK_SHIFT, VK_V,
+    KEYEVENTF_KEYUP, SendInput, VK_CONTROL, VK_H, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MB_ICONERROR, MB_OK,
@@ -36,8 +37,15 @@ const VK_MENU_MASK: u16 = 0xE8;
 const WM_APP_HOTKEY: u32 = WM_APP + 1;
 const WM_APP_WORKER_DONE: u32 = WM_APP + 2;
 
-const HK_DOWN: usize = 1;
-const HK_RELEASE: usize = 2;
+const HK_DOWN: u8 = 1;
+const HK_RELEASE: u8 = 2;
+
+/// Lock-free, allocation-free ring buffer for hotkey events so `WH_KEYBOARD_LL` never loses
+/// transitions when `PostThreadMessageW` is dropped by Win32 modal loops (e.g. tray menu).
+const HK_RING_CAP: usize = 16;
+static HK_RING: [AtomicU8; HK_RING_CAP] = [const { AtomicU8::new(0) }; HK_RING_CAP];
+static HK_HEAD: AtomicUsize = AtomicUsize::new(0);
+static HK_TAIL: AtomicUsize = AtomicUsize::new(0);
 
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static H_SWALLOWED: AtomicBool = AtomicBool::new(false);
@@ -84,10 +92,12 @@ impl Drop for SingleInstance {
 pub struct KeyboardHook(HHOOK);
 
 impl KeyboardHook {
-    /// Installs the hook on the current thread (which must pump Win32 messages via `next_events`).
+    /// Installs the hook on the current thread (which must pump Win32 messages via `wait_and_pump_events`).
     pub fn install() -> Result<Self, String> {
         unsafe {
             MAIN_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+            HK_HEAD.store(0, Ordering::Release);
+            HK_TAIL.store(0, Ordering::Release);
             let hhk = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), null_mut(), 0);
             if hhk.is_null() {
                 return Err(format!(
@@ -108,7 +118,19 @@ impl Drop for KeyboardHook {
         MAIN_THREAD_ID.store(0, Ordering::Release);
         H_SWALLOWED.store(false, Ordering::Release);
         CHORD_ACTIVE.store(false, Ordering::Release);
+        HK_HEAD.store(0, Ordering::Release);
+        HK_TAIL.store(0, Ordering::Release);
     }
+}
+
+/// Returns `true` and resets hook state if `CHORD_ACTIVE` is stuck after a missed key-up
+/// (for example, when UAC, Lock Screen, or Ctrl+Alt+Del interrupts a Push-to-Talk hold).
+pub fn recover_stale_chord() -> bool {
+    if CHORD_ACTIVE.load(Ordering::Acquire) && !key_down(VK_LMENU) {
+        H_SWALLOWED.store(false, Ordering::Release);
+        return CHORD_ACTIVE.swap(false, Ordering::AcqRel);
+    }
+    false
 }
 
 /// Signals the main thread's Win32 message loop immediately when background work finishes.
@@ -128,6 +150,9 @@ pub fn wait_and_pump_events(out: &mut Vec<AppEvent>, timeout_ms: u32) {
     if drain_messages(out) {
         return;
     }
+    if !out.is_empty() {
+        return;
+    }
     unsafe {
         MsgWaitForMultipleObjects(0, null(), 0, timeout_ms, QS_ALLINPUT);
     }
@@ -144,11 +169,9 @@ fn drain_messages(out: &mut Vec<AppEvent>) -> bool {
                     out.push(AppEvent::Quit);
                     got_quit = true;
                 }
-                WM_APP_HOTKEY => match msg.wParam {
-                    HK_DOWN => out.push(AppEvent::HotkeyDown),
-                    HK_RELEASE => out.push(AppEvent::HotkeyRelease),
-                    _ => {}
-                },
+                // Hotkey payloads are carried by the lock-free ring buffer below;
+                // WM_APP_HOTKEY serves solely as a wake-up signal.
+                WM_APP_HOTKEY => {}
                 WM_APP_WORKER_DONE => out.push(AppEvent::WorkerDone),
                 _ => {
                     TranslateMessage(&msg);
@@ -157,7 +180,38 @@ fn drain_messages(out: &mut Vec<AppEvent>) -> bool {
             }
         }
     }
+    drain_hotkey_ring(out);
     got_quit
+}
+
+fn push_hotkey(kind: u8) {
+    let tail = HK_TAIL.load(Ordering::Relaxed);
+    let head = HK_HEAD.load(Ordering::Acquire);
+    if tail.wrapping_sub(head) < HK_RING_CAP {
+        HK_RING[tail % HK_RING_CAP].store(kind, Ordering::Relaxed);
+        HK_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    let tid = MAIN_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            PostThreadMessageW(tid, WM_APP_HOTKEY, 0, 0);
+        }
+    }
+}
+
+fn drain_hotkey_ring(out: &mut Vec<AppEvent>) {
+    let mut head = HK_HEAD.load(Ordering::Relaxed);
+    let tail = HK_TAIL.load(Ordering::Acquire);
+    while head != tail {
+        match HK_RING[head % HK_RING_CAP].load(Ordering::Relaxed) {
+            HK_DOWN => out.push(AppEvent::HotkeyDown),
+            HK_RELEASE => out.push(AppEvent::HotkeyRelease),
+            _ => {}
+        }
+        head = head.wrapping_add(1);
+    }
+    HK_HEAD.store(head, Ordering::Release);
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -174,7 +228,15 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             if vk == VK_H {
                 if is_down {
                     if H_SWALLOWED.load(Ordering::Relaxed) {
-                        return 1; // suppress key-repeat cleanly
+                        if key_down(VK_LMENU) {
+                            return 1; // suppress key-repeat cleanly
+                        }
+                        // Left Alt is no longer held (missed key-up during UAC/lock screen):
+                        // clear stale state so this normal `H` press is not swallowed.
+                        H_SWALLOWED.store(false, Ordering::Relaxed);
+                        if CHORD_ACTIVE.swap(false, Ordering::Relaxed) {
+                            push_hotkey(HK_RELEASE);
+                        }
                     }
                     if is_bare_left_alt_chord() {
                         H_SWALLOWED.store(true, Ordering::Relaxed);
@@ -184,18 +246,18 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                             key_event(VK_MENU_MASK, 0),
                             key_event(VK_MENU_MASK, KEYEVENTF_KEYUP),
                         ]);
-                        post_hotkey(HK_DOWN);
+                        push_hotkey(HK_DOWN);
                         return 1; // swallow `H` so apps never see Alt+H or `h`
                     }
                 } else if is_up && H_SWALLOWED.swap(false, Ordering::Relaxed) {
                     if CHORD_ACTIVE.swap(false, Ordering::Relaxed) {
-                        post_hotkey(HK_RELEASE);
+                        push_hotkey(HK_RELEASE);
                     }
                     return 1; // swallow orphan `H` key-up
                 }
             } else if vk == VK_LMENU && is_up {
                 if CHORD_ACTIVE.swap(false, Ordering::Relaxed) {
-                    post_hotkey(HK_RELEASE);
+                    push_hotkey(HK_RELEASE);
                 }
                 // Always pass VK_LMENU through so Alt+Tab, Alt+F4, etc. behave normally.
             }
@@ -218,15 +280,6 @@ fn is_bare_left_alt_chord() -> bool {
         && !key_down(VK_RWIN)
 }
 
-fn post_hotkey(kind: usize) {
-    let tid = MAIN_THREAD_ID.load(Ordering::Acquire);
-    if tid != 0 {
-        unsafe {
-            PostThreadMessageW(tid, WM_APP_HOTKEY, kind, 0);
-        }
-    }
-}
-
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -246,7 +299,7 @@ pub fn show_error(title: &str, message: &str) {
 
 /// Copies `text` to the clipboard, clears lingering modifiers, simulates `Ctrl+V`,
 /// calls `on_pasted` immediately (so the tray turns Idle right away), and restores
-/// prior Unicode clipboard text after ~150 ms.
+/// prior Unicode clipboard text after ~150 ms if the clipboard has not changed since.
 pub fn paste_and_restore(text: &str, on_pasted: impl FnOnce()) {
     if text.is_empty() {
         on_pasted();
@@ -254,21 +307,45 @@ pub fn paste_and_restore(text: &str, on_pasted: impl FnOnce()) {
     }
 
     let previous_text = read_clipboard_text();
-    if !write_clipboard_text(text) {
+    if !write_clipboard_text(text, true) {
         on_pasted();
         return;
     }
+    let seq_after_write = unsafe { GetClipboardSequenceNumber() };
 
-    // Explicitly release Alt/Ctrl variants so Windows won't treat Ctrl+V as Ctrl+Alt+V
-    // (especially important in Toggle mode if the user hasn't finished lifting Left Alt).
-    send_keys(&[
-        key_event(VK_LMENU, KEYEVENTF_KEYUP),
-        key_event(VK_RMENU, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-        key_event(VK_LCONTROL, KEYEVENTF_KEYUP),
-        key_event(VK_RCONTROL, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-        key_event(VK_CONTROL, KEYEVENTF_KEYUP),
-    ]);
-    thread::sleep(Duration::from_millis(5));
+    // Release only currently-held modifiers so Ctrl+V isn't turned into Ctrl+Alt+V,
+    // Ctrl+Shift+V, or Win+Ctrl+V, without injecting spurious KEYUPs for unpressed keys.
+    let mut release = Vec::with_capacity(10);
+    if key_down(VK_LMENU) {
+        release.push(key_event(VK_MENU_MASK, 0));
+        release.push(key_event(VK_MENU_MASK, KEYEVENTF_KEYUP));
+        release.push(key_event(VK_LMENU, KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_RMENU) {
+        release.push(key_event(VK_RMENU, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_LCONTROL) {
+        release.push(key_event(VK_LCONTROL, KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_RCONTROL) {
+        release.push(key_event(VK_RCONTROL, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_LSHIFT) {
+        release.push(key_event(VK_LSHIFT, KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_RSHIFT) {
+        release.push(key_event(VK_RSHIFT, KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_LWIN) {
+        release.push(key_event(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    if key_down(VK_RWIN) {
+        release.push(key_event(VK_RWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP));
+    }
+    if !release.is_empty() {
+        send_keys(&release);
+        thread::sleep(Duration::from_millis(5));
+    }
 
     send_keys(&[
         key_event(VK_CONTROL, 0),
@@ -280,8 +357,11 @@ pub fn paste_and_restore(text: &str, on_pasted: impl FnOnce()) {
     on_pasted();
     thread::sleep(Duration::from_millis(150));
 
-    if let Some(prev_utf16) = previous_text {
-        write_clipboard_utf16(&prev_utf16);
+    // Only restore if nothing else modified the clipboard during the 150 ms window.
+    if unsafe { GetClipboardSequenceNumber() } == seq_after_write {
+        if let Some(prev_utf16) = previous_text {
+            write_clipboard_utf16(&prev_utf16, true);
+        }
     }
 }
 
@@ -320,6 +400,43 @@ fn open_clipboard_retry() -> bool {
     false
 }
 
+fn clipboard_exclude_formats() -> (u32, u32) {
+    static FORMATS: OnceLock<(u32, u32)> = OnceLock::new();
+    *FORMATS.get_or_init(|| {
+        let monitor = to_wide("ExcludeClipboardContentFromMonitorProcessing");
+        let history = to_wide("CanIncludeInClipboardHistory");
+        unsafe {
+            (
+                RegisterClipboardFormatW(monitor.as_ptr()),
+                RegisterClipboardFormatW(history.as_ptr()),
+            )
+        }
+    })
+}
+
+unsafe fn set_clipboard_dword(format: u32, value: u32) {
+    if format == 0 {
+        return;
+    }
+    let bytes = value.to_le_bytes();
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if hmem.is_null() {
+            return;
+        }
+        let dst = GlobalLock(hmem) as *mut c_void;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            return;
+        }
+        copy_nonoverlapping(bytes.as_ptr() as *const c_void, dst, bytes.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
+        }
+    }
+}
+
 fn read_clipboard_text() -> Option<Vec<u16>> {
     let cf = CF_UNICODETEXT as u32;
     unsafe {
@@ -355,12 +472,12 @@ fn read_clipboard_text() -> Option<Vec<u16>> {
     }
 }
 
-fn write_clipboard_text(text: &str) -> bool {
+fn write_clipboard_text(text: &str, exclude_from_history: bool) -> bool {
     let wide = to_wide(text);
-    write_clipboard_utf16(&wide)
+    write_clipboard_utf16(&wide, exclude_from_history)
 }
 
-fn write_clipboard_utf16(wide_nul: &[u16]) -> bool {
+fn write_clipboard_utf16(wide_nul: &[u16], exclude_from_history: bool) -> bool {
     let bytes = wide_nul.len() * std::mem::size_of::<u16>();
     if bytes == 0 {
         return false;
@@ -394,6 +511,11 @@ fn write_clipboard_utf16(wide_nul: &[u16]) -> bool {
             return false;
         }
         // Ownership of `hmem` transfers to the OS on success.
+        if exclude_from_history {
+            let (fmt_monitor, fmt_history) = clipboard_exclude_formats();
+            set_clipboard_dword(fmt_monitor, 0);
+            set_clipboard_dword(fmt_history, 0);
+        }
         CloseClipboard();
         true
     }

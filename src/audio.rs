@@ -10,7 +10,7 @@ use cpal::{
 
 pub const TARGET_SR: u32 = tinyasr::SAMPLE_RATE; // 16_000 Hz
 const INITIAL_CAPACITY_SAMPLES: usize = TARGET_SR as usize * 30;
-const MAX_RETAINED_CAPACITY: usize = TARGET_SR as usize * 60;
+const MAX_RECORDING_SAMPLES: usize = TARGET_SR as usize * 120; // 2 minutes
 
 /// Stateful mono converter/resampler from arbitrary device rate/channels to 16 kHz mono f32.
 struct MonoResampler {
@@ -88,12 +88,14 @@ struct SharedCapture {
     active: AtomicBool,
     reset: AtomicBool,
     broken: AtomicBool,
+    max_reached: AtomicBool,
 }
 
 /// Persistent WASAPI capture engine that keeps the stream built and paused (`IAudioClient::Stop`)
 /// when idle, making toggle-on (`Start`) ~0.01 ms instead of ~970 ms cold initialization.
 pub struct AudioEngine {
     stream: Option<Stream>,
+    device_id: Option<String>,
     shared: Arc<SharedCapture>,
     recording: bool,
 }
@@ -107,9 +109,11 @@ impl AudioEngine {
             active: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             broken: AtomicBool::new(false),
+            max_reached: AtomicBool::new(false),
         });
         let mut engine = Self {
             stream: None,
+            device_id: None,
             shared,
             recording: false,
         };
@@ -121,13 +125,43 @@ impl AudioEngine {
         self.recording
     }
 
+    /// Returns `true` when the active recording has hit `MAX_RECORDING_SAMPLES` (2 minutes).
+    pub fn is_max_duration_reached(&self) -> bool {
+        self.recording && self.shared.max_reached.load(Ordering::Acquire)
+    }
+
     pub fn start(&mut self) -> Result<(), String> {
         if self.recording {
             return Ok(());
         }
-        if self.stream.is_none() || self.shared.broken.load(Ordering::Acquire) {
+
+        // Detect Windows default microphone changes (e.g. newly connected USB/Bluetooth headset)
+        // with a fast metadata query instead of rebuilding the stream unnecessarily.
+        let default_changed = current_default_device_id()
+            .is_some_and(|id| self.device_id.as_deref() != Some(id.as_str()));
+
+        if self.stream.is_none() || self.shared.broken.load(Ordering::Acquire) || default_changed {
             self.stream = None;
+            self.device_id = None;
             self.ensure_stream()?;
+        }
+
+        // Keep `active = false` until `stream.play()` succeeds so (1) failed retries never leave
+        // `active` stuck `true`, and (2) stale packets flushed immediately on `IAudioClient::Start`
+        // are ignored.
+        self.shared.active.store(false, Ordering::Release);
+        self.shared.max_reached.store(false, Ordering::Release);
+
+        if let Err(e) = self.stream.as_ref().unwrap().play() {
+            // Device may have changed or disconnected — rebuild once cleanly.
+            self.stream = None;
+            self.device_id = None;
+            self.ensure_stream()?;
+            self.stream
+                .as_ref()
+                .unwrap()
+                .play()
+                .map_err(|e2| format!("Failed to start microphone stream: {e2} (initial: {e})"))?;
         }
 
         {
@@ -136,20 +170,6 @@ impl AudioEngine {
         }
         self.shared.reset.store(true, Ordering::Release);
         self.shared.active.store(true, Ordering::Release);
-
-        if let Err(e) = self.stream.as_ref().unwrap().play() {
-            // Device may have changed or disconnected — rebuild once cleanly.
-            self.shared.active.store(false, Ordering::Release);
-            self.stream = None;
-            self.ensure_stream()?;
-            self.shared.reset.store(true, Ordering::Release);
-            self.shared.active.store(true, Ordering::Release);
-            self.stream
-                .as_ref()
-                .unwrap()
-                .play()
-                .map_err(|_| format!("Failed to start microphone stream: {e}"))?;
-        }
         self.recording = true;
         Ok(())
     }
@@ -161,16 +181,12 @@ impl AudioEngine {
         }
         self.recording = false;
         self.shared.active.store(false, Ordering::Release);
+        self.shared.max_reached.store(false, Ordering::Release);
         if let Some(ref stream) = self.stream {
             let _ = stream.pause();
         }
         let mut buf = self.shared.buffer.lock().unwrap_or_else(|e| e.into_inner());
-        let pcm = buf.clone();
-        buf.clear();
-        if buf.capacity() > MAX_RETAINED_CAPACITY {
-            buf.shrink_to(INITIAL_CAPACITY_SAMPLES);
-        }
-        pcm
+        std::mem::replace(&mut *buf, Vec::with_capacity(INITIAL_CAPACITY_SAMPLES))
     }
 
     /// Cancels an active capture without cloning/returning audio.
@@ -180,6 +196,7 @@ impl AudioEngine {
         }
         self.recording = false;
         self.shared.active.store(false, Ordering::Release);
+        self.shared.max_reached.store(false, Ordering::Release);
         if let Some(ref stream) = self.stream {
             let _ = stream.pause();
         }
@@ -192,6 +209,7 @@ impl AudioEngine {
         let device = host
             .default_input_device()
             .ok_or_else(|| "No default microphone input device found".to_string())?;
+        let dev_id = device.id().ok().map(|id| id.to_string());
 
         // Skip `supported_input_configs()` (~540 ms on Intel SST); `default_input_config()` is ~0.2 ms
         // and our stateful boxcar resampler handles arbitrary rates/channels cleanly.
@@ -223,7 +241,8 @@ impl AudioEngine {
                             resampler.reset();
                         }
                         let Ok(mut out) = shared.buffer.lock() else { return };
-                        if out.len() >= MAX_RETAINED_CAPACITY * 2 {
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                             return;
                         }
                         if channels == 1 {
@@ -236,6 +255,9 @@ impl AudioEngine {
                                 let sum: f32 = frame.iter().copied().sum();
                                 resampler.push_frame(sum * inv, &mut out);
                             }
+                        }
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                         }
                     },
                     err_fn,
@@ -253,7 +275,8 @@ impl AudioEngine {
                             resampler.reset();
                         }
                         let Ok(mut out) = shared.buffer.lock() else { return };
-                        if out.len() >= MAX_RETAINED_CAPACITY * 2 {
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                             return;
                         }
                         let scale = 1.0_f32 / 32768.0_f32;
@@ -267,6 +290,9 @@ impl AudioEngine {
                                 let sum: f32 = frame.iter().map(|&x| x as f32).sum();
                                 resampler.push_frame(sum * inv, &mut out);
                             }
+                        }
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                         }
                     },
                     err_fn,
@@ -284,7 +310,8 @@ impl AudioEngine {
                             resampler.reset();
                         }
                         let Ok(mut out) = shared.buffer.lock() else { return };
-                        if out.len() >= MAX_RETAINED_CAPACITY * 2 {
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                             return;
                         }
                         let scale = 1.0_f32 / 32768.0_f32;
@@ -298,6 +325,9 @@ impl AudioEngine {
                                 let sum: f32 = frame.iter().map(|&x| x as f32 - 32768.0).sum();
                                 resampler.push_frame(sum * inv, &mut out);
                             }
+                        }
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                         }
                     },
                     err_fn,
@@ -315,7 +345,8 @@ impl AudioEngine {
                             resampler.reset();
                         }
                         let Ok(mut out) = shared.buffer.lock() else { return };
-                        if out.len() >= MAX_RETAINED_CAPACITY * 2 {
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
                             return;
                         }
                         let scale = 1.0_f32 / 2_147_483_648.0_f32;
@@ -330,6 +361,9 @@ impl AudioEngine {
                                 resampler.push_frame(sum * inv, &mut out);
                             }
                         }
+                        if out.len() >= MAX_RECORDING_SAMPLES {
+                            shared.max_reached.store(true, Ordering::Release);
+                        }
                     },
                     err_fn,
                     None,
@@ -343,8 +377,17 @@ impl AudioEngine {
         // Keep stopped until the user toggles recording on.
         let _ = stream.pause();
         self.stream = Some(stream);
+        self.device_id = dev_id;
         Ok(())
     }
+}
+
+fn current_default_device_id() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()?
+        .id()
+        .ok()
+        .map(|id| id.to_string())
 }
 
 fn default_config(device: &cpal::Device) -> Result<(SampleFormat, StreamConfig), String> {

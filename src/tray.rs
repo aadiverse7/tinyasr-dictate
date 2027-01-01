@@ -106,6 +106,15 @@ impl Tray {
         let _ = self.icon.set_tooltip(Some(tooltip_for(status, self.mode)));
     }
 
+    /// Surfaces a non-fatal runtime error (e.g. mic permission or transcription failure) in the
+    /// tray tooltip so release builds (which hide the console) do not fail silently.
+    pub fn set_error_tooltip(&mut self, message: &str) {
+        // Win32 NOTIFYICONDATAW::szTip holds at most 127 UTF-16 code units + NUL.
+        let full = format!("TinyASR Dictate — Error: {message}");
+        let truncated: String = full.chars().take(120).collect();
+        let _ = self.icon.set_tooltip(Some(truncated));
+    }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.toggle_item.set_checked(mode == Mode::Toggle);
