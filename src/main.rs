@@ -96,7 +96,24 @@ fn start_recording(audio: &mut AudioEngine, busy: bool, tray: &mut Tray) {
         Err(e) => {
             #[cfg(debug_assertions)]
             eprintln!("Mic start error: {e}");
-            let _ = e;
+            tray.set_error_tooltip(&e);
+        }
+    }
+}
+
+fn drain_worker_results(
+    done_rx: &mpsc::Receiver<Option<String>>,
+    busy: &mut bool,
+    audio: &AudioEngine,
+    tray: &mut Tray,
+) {
+    while let Ok(err) = done_rx.try_recv() {
+        *busy = false;
+        if !audio.is_recording() {
+            tray.set_status(Status::Idle);
+            if let Some(msg) = err {
+                tray.set_error_tooltip(&msg);
+            }
         }
     }
 }
@@ -118,16 +135,16 @@ fn run() -> Result<(), String> {
     let _hook = win::KeyboardHook::install()?;
 
     let (job_tx, job_rx) = mpsc::channel::<Vec<f32>>();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<Option<String>>();
 
     let worker_models = Arc::clone(&models);
     let worker = thread::spawn(move || {
         while let Ok(pcm) = job_rx.recv() {
             let mut notified = false;
-            let mut notify_done = || {
+            let mut notify_done = |err: Option<String>| {
                 if !notified {
                     notified = true;
-                    let _ = done_tx.send(());
+                    let _ = done_tx.send(err);
                     win::wake_worker_done();
                 }
             };
@@ -135,13 +152,12 @@ fn run() -> Result<(), String> {
                 Ok(text) => {
                     #[cfg(debug_assertions)]
                     eprintln!("Transcribed ({} samples): {text:?}", pcm.len());
-                    win::paste_and_restore(&text, &mut notify_done);
+                    win::paste_and_restore(&text, || notify_done(None));
                 }
                 Err(e) => {
                     #[cfg(debug_assertions)]
                     eprintln!("Transcription error: {e}");
-                    let _ = e;
-                    notify_done();
+                    notify_done(Some(e));
                 }
             }
         }
@@ -155,26 +171,34 @@ fn run() -> Result<(), String> {
     while running {
         win::wait_and_pump_events(&mut events, WAIT_TIMEOUT_MS);
 
-        while let Ok(()) = done_rx.try_recv() {
-            busy = false;
-            if !audio.is_recording() {
-                tray.set_status(Status::Idle);
-            }
+        drain_worker_results(&done_rx, &mut busy, &audio, &mut tray);
+
+        // Auto-stop if recording hit the 2-minute buffer cap instead of silently dropping audio.
+        if audio.is_max_duration_reached() {
+            stop_and_dispatch(&mut audio, &job_tx, &mut busy, &mut tray);
+        }
+
+        // Recover Push-to-Talk if Left Alt key-up was lost during UAC or lock screen.
+        if win::recover_stale_chord() && mode == Mode::PushToTalk && audio.is_recording() {
+            stop_and_dispatch(&mut audio, &job_tx, &mut busy, &mut tray);
         }
 
         tray.poll_actions(&mut actions);
         for action in actions.drain(..) {
             match action {
                 TrayAction::Quit => running = false,
-                TrayAction::SetMode(new_mode) if new_mode != mode => {
-                    if audio.is_recording() && !busy {
-                        audio.cancel();
-                        tray.set_status(Status::Idle);
+                TrayAction::SetMode(new_mode) => {
+                    if new_mode != mode {
+                        if audio.is_recording() && !busy {
+                            audio.cancel();
+                            tray.set_status(Status::Idle);
+                        }
+                        mode = new_mode;
                     }
-                    mode = new_mode;
+                    // Always resync checkmarks: clicking an already-checked CheckMenuItem
+                    // natively toggles it off in Win32.
                     tray.set_mode(mode);
                 }
-                TrayAction::SetMode(_) => {}
             }
         }
 
@@ -189,12 +213,7 @@ fn run() -> Result<(), String> {
                     break;
                 }
                 AppEvent::WorkerDone => {
-                    while let Ok(()) = done_rx.try_recv() {
-                        busy = false;
-                        if !audio.is_recording() {
-                            tray.set_status(Status::Idle);
-                        }
-                    }
+                    drain_worker_results(&done_rx, &mut busy, &audio, &mut tray);
                 }
                 AppEvent::HotkeyDown => match mode {
                     Mode::Toggle => {
